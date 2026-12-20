@@ -1,38 +1,49 @@
 # Adaptive PD · vLLM V1
 
-在三张 PCIe GPU 上做 Prefill / Decode 分离。网关按请求选择本地推理或跨卡传输 KV，并在长输入与长生成负载之间切换 GPU 2 的角色。
+**English** · [简体中文](README.zh-CN.md)
 
-基于 [freelulul/vllm-ppd](https://github.com/freelulul/vllm-ppd/tree/28aaa63c6d7a0a0e00d97f8c958291bb6b6a4367) 的研究扩展。保留上游 [项目说明与论文引用](UPSTREAM.md)。本仓库聚焦单机三卡 NIXL 路径，不含旧版 NCCL 部署矩阵。
+Adaptive PD runs vLLM on three PCIe GPUs in a single host. GPU 0 handles prefill and GPU 1 handles decode. GPU 2 keeps the model loaded and switches roles as demand changes. It can join prefill for long prompts (2P1D) or decode for long generations (1P2D).
+
+The gateway also chooses an execution path for each request. For example, when a decode GPU already has most of a conversation in its KV cache, processing a short follow-up locally can avoid a cross-GPU transfer.
+
+This research project extends [freelulul/vllm-ppd](https://github.com/freelulul/vllm-ppd/tree/28aaa63c6d7a0a0e00d97f8c958291bb6b6a4367). See the [upstream README and paper citation](UPSTREAM.md). This repository covers the three-GPU NIXL configuration and omits the legacy NCCL deployment scripts.
 
 ```text
-                          ┌ GPU 0   Prefill
-客户端 → 统一网关 :10000 ──┼ GPU 1   Decode
-                          └ GPU 2   Prefill / Decode（常驻）
-           ↑ KV 事件与负载       P ── NIXL / UCX ──▶ D
+                             ┌ GPU 0   Prefill
+Client → Gateway :10000 ─────┼ GPU 1   Decode
+             ↑               └ GPU 2   Prefill or decode
+       KV events & load
+                             Prefill ── NIXL / UCX ──▶ Decode
 ```
 
-| 机制 | 实现 |
+| Component | Implementation |
 | --- | --- |
-| KV 事件订阅、缺失事件重放与前缀定位 | [kv_index.py](ppd/kv_index.py) |
-| 比较缓存命中、计算、队列与传输成本 | [path_cost.py](ppd/path_cost.py) |
-| 到达窗口、队列压力与双向滞回 | [adaptive_policy.py](ppd/adaptive_policy.py) |
-| 渐进迁移、截止时间优先调度 | [migration.py](ppd/migration.py) · [deadline.py](ppd/deadline.py) |
-| 单进程网关与代理 | [embedded_gateway.py](ppd/embedded_gateway.py) · [comprehensive_proxy.py](ppd/comprehensive_proxy.py) |
-| 同构 GQA 整行传输 | [NIXL 补丁](patches/nixl-packed-row.patch) |
+| KV event subscription, replay and prefix lookup | [kv_index.py](ppd/kv_index.py) |
+| Routing based on cache hits, compute, queueing and transfer costs | [path_cost.py](ppd/path_cost.py) |
+| Arrival windows, queue pressure and switching hysteresis | [adaptive_policy.py](ppd/adaptive_policy.py) |
+| Gradual role migration and earliest-deadline-first scheduling | [migration.py](ppd/migration.py) · [deadline.py](ppd/deadline.py) |
+| Single-process gateway and proxy | [embedded_gateway.py](ppd/embedded_gateway.py) · [comprehensive_proxy.py](ppd/comprehensive_proxy.py) |
+| Whole-row KV transfers for matching GQA instances | [NIXL patch](patches/nixl-packed-row.patch) |
 
-## 快速开始
+## Quick start
 
-参考环境为 Linux、Python 3.12、三张 RTX 6000D、vLLM 0.35.0、PyTorch 2.14.0、NIXL 1.6.0、FlashInfer 0.7.6.post1。使用支持 CUDA IPC 的 UCX 和相互兼容的驱动、CUDA、PyTorch 与 FlashInfer 构建。请在独立环境内安装 GPU 依赖，并准备本地可用的 Llama-3.1-8B-Instruct NVFP4 权重和 tokenizer。模型与数据需自行取得使用许可。
+### 1. Prepare the environment
+
+The reference setup uses Linux, Python 3.12, three RTX 6000D GPUs, vLLM 0.35.0, PyTorch 2.14.0, NIXL 1.6.0 and FlashInfer 0.7.6.post1. Install the GPU stack in an isolated environment with CUDA IPC support in UCX and compatible driver, CUDA, PyTorch and FlashInfer builds. The launch scripts require Bash, `ss`, `setsid` and `curl`.
+
+Provide a local NVFP4 checkpoint and tokenizer for Llama-3.1-8B-Instruct. Obtain permission to use your chosen model and datasets separately.
 
 ```bash
 git clone https://github.com/qihao207/adaptive-pd.git
 cd adaptive-pd
-# 在上述 GPU 环境中安装网关依赖
+# Install gateway dependencies in the prepared GPU environment.
 python -m pip install -r requirements.txt
 python -m unittest discover -s scripts/tests
 ```
 
-**安装前请审阅补丁。** 安装器会修改当前 Python 环境中的 vLLM，并在同目录保留首次备份。仅对上述参考版本验证过。请先停止这个环境中的推理服务。
+### 2. Install the patch and start the service
+
+**Review the [patch](patches/nixl-packed-row.patch) before installation.** Stop any inference services using this Python environment. The installer edits the installed vLLM package and saves the original file alongside it on the first run. The patch has only been verified against the reference version above.
 
 ```bash
 python scripts/server/install_nixl_packed_row_xfer.py
@@ -45,7 +56,9 @@ bash scripts/server/start_nixl_adaptive.sh
 curl -fsS http://127.0.0.1:10000/ready
 ```
 
-启动脚本使用 Bash、ss、setsid 和 curl。HTTP 默认监听本机，启动时在 `.secrets/` 生成客户端和管理密钥。请在隔离网络内运行，避免公开后端或控制端口。日志位于 `logs/nixl_adaptive/` 和 `logs/nixl_1P_2D/`。
+### 3. Send a request
+
+The HTTP gateway binds to localhost by default. Startup generates separate client and admin keys under `.secrets/`. Use an isolated network and keep backend and control ports private. Check `logs/nixl_adaptive/` and `logs/nixl_1P_2D/` if the readiness check fails.
 
 ```bash
 python - <<'PY'
@@ -63,13 +76,22 @@ with urllib.request.urlopen(req, timeout=120) as resp:
 PY
 ```
 
-## 传输与对照实验
+## Compare KV transfer layouts
 
-BLHNC 将同一块的各层 KV 放进同一段连续地址。补丁让同构 TP=1、PP=1 的 GQA 实例按整行注册 NIXL 区域。两端需使用一致的布局和块大小。以 32 层、32 tokens/block 的参考模型为例，单层页面为 36 KiB，整行为 1.125 MiB。不同块仍可独立分配。
+BLHNC stores all layers of a KV block in one contiguous address range. The patch registers that entire row as one NIXL region for matching grouped-query attention (GQA) instances with TP=1 and PP=1. Both endpoints must use the same layout and block size.
 
-要比较传输方式，请每轮先停止服务，在相同模型、请求序列和预热条件下分别使用 `LBHNC + PPD_NIXL_PACKED_ROW_XFER=0` 和 `BLHNC + PPD_NIXL_PACKED_ROW_XFER=1`，保持网关策略一致。记录拷贝次数、总字节数与客户端 TTFT、TPOT。仅关闭整行开关时布局不会自动切回 LBHNC。
+For the reference NVFP4 model with 32 layers and 32 tokens per block, each layer occupies 36 KiB per block. A complete row spans 1.125 MiB. The allocator can still place different blocks independently.
 
-以下是小规模流程验证。Qasper 输入为含 `_id`、`context`、`input` 的 LongBench JSONL，ShareGPT 输入为含 `conversations` 的 JSON 数组。生成的工作负载含原文，不应提交到 Git。
+| Configuration | `VLLM_KV_CACHE_LAYOUT` | `PPD_NIXL_PACKED_ROW_XFER` |
+| --- | --- | --- |
+| Per-layer baseline | `LBHNC` | `0` |
+| Whole-row transfer | `BLHNC` | `1` |
+
+Stop the service between runs, export both settings, then restart it. Disabling whole-row transfers alone leaves the layout unchanged. Keep the model, request sequence, warm-up and gateway policy fixed. Compare copy counts and bytes transferred alongside client-side time to first token (TTFT) and time per output token (TPOT).
+
+### Run a small mixed workload
+
+Use LongBench Qasper JSONL records with `_id`, `context` and `input` fields, and a ShareGPT JSON array with a `conversations` field in each entry. The generated workload includes source text. Keep it out of Git.
 
 ```bash
 python scripts/benchmark/bench_adaptive_mix.py prepare \
@@ -80,8 +102,10 @@ python scripts/benchmark/bench_adaptive_mix.py run \
 bash scripts/server/stop_nixl_adaptive.sh
 ```
 
-要撤销补丁，在停止服务后检查 `base_worker.py.orig_before_ppd_packed_row` 与当前环境版本一致，再从该备份恢复，或重建独立环境。回归测试仅覆盖软件逻辑，完整性能验证需三卡实机。
+### Roll back the patch
 
-## 许可
+Stop the service and verify that `base_worker.py.orig_before_ppd_packed_row` matches the installed vLLM version. Restore that backup over `base_worker.py` or recreate the isolated environment. The regression tests cover software behavior. Performance validation requires the three-GPU setup.
 
-[Apache-2.0](LICENSE) · [来源与修改说明](NOTICE)。模型权重、数据集和第三方依赖遵循各自许可。
+## License
+
+[Apache-2.0](LICENSE) · [Attribution and modifications](NOTICE). Model weights, datasets and third-party dependencies retain their respective licenses.
