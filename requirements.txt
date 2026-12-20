@@ -1,0 +1,12 @@
+# Gateway and test dependencies. Install the GPU stack separately (README).
+aiohttp
+quart
+hypercorn
+uvicorn
+uvloop
+httptools
+pyzmq
+msgpack
+msgspec
+numpy
+transformers

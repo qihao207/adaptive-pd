@@ -1,0 +1,39 @@
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py
+@@ -1896,14 +1896,25 @@
+                     and cache[0].is_contiguous()
+                     and cache[0].nbytes == physical_page_size
+                 )
+-                # Block-outermost MLA: one block row holds every layer's page.
++                # Block-outermost MLA (or homogeneous TP=1/PP=1 GQA when opted in):
++                # one block row holds every layer's page contiguously in shared storage.
++                packed_gqa_homog = (
++                    os.environ.get("PPD_NIXL_PACKED_ROW_XFER", "0") == "1"
++                    and self._has_packed_cache
++                    and not self._has_mamba
++                    and self.world_size == 1
++                    and self.pp_size == 1
++                    and storage_is_block_major
++                    and not is_host_resident
++                    and page_contiguous
++                )
+                 packed_mla = (
+                     self._has_packed_cache
+                     and not self._has_mamba
+                     and replicated_shared_storage
+                     and storage_is_block_major
+                     and is_mla_region
+-                )
++                ) or packed_gqa_homog
+                 if not self._has_packed_cache and _splits_kernel_rows(
+                     layer_name, cache, num_blocks, physical_page_size
+                 ):
+@@ -1995,7 +2006,7 @@
+                     region_index = seen_region_keys.index(region_key)
+                     assert region_mem_types[region_index] == mem_type
+                     self._region_is_mla[region_index] |= is_mla_region
+-                    if is_mla_region:
++                    if is_mla_region or packed_gqa_homog:
+                         self.block_len_per_layer[region_index] = block_len
+                         self.block_stride_per_layer[region_index] = block_stride
+                         self.region_num_blocks[region_index] = num_blocks
